@@ -10,7 +10,7 @@ use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Risk, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{Risk, Tool, ToolContext, ToolError, ToolOutput, de_u8_lenient};
 
 fn schema_value<T: JsonSchema>() -> Value {
     serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"}))
@@ -111,6 +111,7 @@ impl Tool for MediaControlTool {
 pub struct SetBrightnessArgs {
     /// Display backlight percentage from 0 to 100 inclusive.
     #[schemars(range(min = 0, max = 100))]
+    #[serde(deserialize_with = "de_u8_lenient")]
     pub percent: u8,
 }
 

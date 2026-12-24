@@ -10,10 +10,169 @@ use std::sync::Arc;
 use alfred_platform::{Capabilities, Desktop, PlatformError};
 use alfred_policy::PathGuard;
 pub use alfred_policy::Risk;
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+
+/// Deserializes an `Option<usize>` from either an integer, a numeric string (e.g. `"100"`), or `null`.
+pub(crate) fn de_opt_usize_lenient<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| de::Error::custom("expected a non-negative integer")),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| de::Error::custom(format!("expected integer, got string {s:?}")))
+        }
+        Some(other) => Err(de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes a `u8` from either an integer or a numeric string (e.g. `"50"`).
+pub(crate) fn de_u8_lenient<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| u8::try_from(u).ok())
+            .ok_or_else(|| de::Error::custom("expected an integer between 0 and 255")),
+        Value::String(s) => s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| de::Error::custom(format!("expected integer 0..=255, got {s:?}"))),
+        other => Err(de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes an `Option<bool>` from either a boolean, `"true"`/`"false"`, or `null`.
+pub(crate) fn de_opt_bool_lenient<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(de::Error::custom(format!("expected boolean, got {s:?}"))),
+        },
+        Some(other) => Err(de::Error::custom(format!("expected boolean, got {other}"))),
+    }
+}
+
+/// Deserializes a `Vec<String>` treating `null` as an empty vector.
+pub(crate) fn de_vec_string_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Vec<String>> = Option::deserialize(deserializer)?;
+    Ok(val.unwrap_or_default())
+}
+
+/// Deserializes an `Option<usize>` from either an integer, a numeric string (e.g. `"100"`), or `null`.
+pub(crate) fn de_opt_usize_lenient<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| usize::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| de::Error::custom("expected a non-negative integer")),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|_| de::Error::custom(format!("expected integer, got string {s:?}")))
+        }
+        Some(other) => Err(de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes a `u8` from either an integer or a numeric string (e.g. `"50"`).
+pub(crate) fn de_u8_lenient<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|u| u8::try_from(u).ok())
+            .ok_or_else(|| de::Error::custom("expected an integer between 0 and 255")),
+        Value::String(s) => s
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| de::Error::custom(format!("expected integer 0..=255, got {s:?}"))),
+        other => Err(de::Error::custom(format!(
+            "expected integer or numeric string, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes an `Option<bool>` from either a boolean, `"true"`/`"false"`, or `null`.
+pub(crate) fn de_opt_bool_lenient<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => Err(de::Error::custom(format!("expected boolean, got {s:?}"))),
+        },
+        Some(other) => Err(de::Error::custom(format!(
+            "expected boolean, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes a `Vec<String>` treating `null` as an empty vector.
+pub(crate) fn de_vec_string_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<Vec<String>> = Option::deserialize(deserializer)?;
+    Ok(val.unwrap_or_default())
+}
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 

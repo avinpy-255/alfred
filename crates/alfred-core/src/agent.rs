@@ -212,6 +212,7 @@ impl AgentRunner {
             active.insert(session.id.clone(), cancel.clone());
         }
 
+        let history_checkpoint = session.history.len();
         let result = self
             .run_turn_inner(session, user_prompt, &events_tx, cancel.clone())
             .await;
@@ -245,6 +246,8 @@ impl AgentRunner {
                 Ok(reply)
             }
             Err(TurnAbort::Cancelled) => {
+                // Roll back any partial tool-call turn so subsequent user turns stay valid
+                session.history.truncate(history_checkpoint);
                 let reason = "Task cancelled by user".to_string();
                 let _ = events_tx.send(IpcEvent::Cancelled {
                     session_id: session.id.clone(),
@@ -253,6 +256,7 @@ impl AgentRunner {
                 Err(reason)
             }
             Err(TurnAbort::Failed(msg)) => {
+                session.history.truncate(history_checkpoint);
                 let _ = events_tx.send(IpcEvent::Error {
                     message: msg.clone(),
                 });
@@ -360,7 +364,8 @@ impl AgentRunner {
                 resp.tool_calls.clone(),
             ));
 
-            // Tools run one at a time in v0.x
+            // Tools run one at a time in v0.x; count at most one malformed retry per completion turn.
+            let mut turn_malformed_err: Option<String> = None;
             for tc in resp.tool_calls {
                 if cancel.is_cancelled() {
                     return Err(TurnAbort::Cancelled);
@@ -381,26 +386,30 @@ impl AgentRunner {
                         session.history.push(tool_msg);
                     }
                     Err(SingleToolError::Malformed(err_msg)) => {
-                        if malformed_retries < max_retries {
-                            malformed_retries += 1;
-                            let feedback = json!({
-                                "error": "malformed_tool_call",
-                                "message": err_msg,
-                                "instruction": "Fix the tool name or JSON arguments and try once more."
-                            })
-                            .to_string();
-                            session.history.push(ChatMessage::tool_result(
-                                tc.id.clone(),
-                                tc.name.clone(),
-                                feedback,
-                            ));
-                        } else {
-                            return Err(TurnAbort::Failed(format!(
-                                "Malformed tool call limit exceeded: {err_msg}"
-                            )));
-                        }
+                        turn_malformed_err.get_or_insert(err_msg.clone());
+                        let feedback = json!({
+                            "error": "malformed_tool_call",
+                            "message": err_msg,
+                            "instruction": "Fix the tool name or JSON argument types (use JSON numbers for integers, not strings) and try again."
+                        })
+                        .to_string();
+                        session.history.push(ChatMessage::tool_result(
+                            tc.id.clone(),
+                            tc.name.clone(),
+                            feedback,
+                        ));
                     }
                     Err(SingleToolError::Cancelled) => return Err(TurnAbort::Cancelled),
+                }
+            }
+
+            if let Some(err_msg) = turn_malformed_err {
+                if malformed_retries < max_retries {
+                    malformed_retries += 1;
+                } else {
+                    return Err(TurnAbort::Failed(format!(
+                        "Malformed tool call limit exceeded: {err_msg}"
+                    )));
                 }
             }
         }

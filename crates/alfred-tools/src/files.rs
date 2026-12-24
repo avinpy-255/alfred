@@ -10,7 +10,9 @@ use schemars::{JsonSchema, schema_for};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Risk, Tool, ToolContext, ToolError, ToolOutput};
+use crate::{
+    Risk, Tool, ToolContext, ToolError, ToolOutput, de_opt_bool_lenient, de_opt_usize_lenient,
+};
 
 fn schema_value<T: JsonSchema>() -> Value {
     serde_json::to_value(schema_for!(T)).unwrap_or_else(|_| json!({"type": "object"}))
@@ -43,10 +45,10 @@ pub struct ReadFileArgs {
     /// File path inside allowed_roots.
     pub path: String,
     /// Optional 1-indexed starting line number.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_usize_lenient")]
     pub offset_lines: Option<usize>,
     /// Optional maximum number of lines to read.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_usize_lenient")]
     pub limit_lines: Option<usize>,
 }
 
@@ -151,7 +153,7 @@ pub struct WriteFileArgs {
     /// UTF-8 text content to write.
     pub content: String,
     /// Set true to overwrite an existing file (defaults to false).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_bool_lenient")]
     pub overwrite: Option<bool>,
 }
 
