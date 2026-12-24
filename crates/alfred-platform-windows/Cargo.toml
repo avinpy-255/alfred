@@ -1,0 +1,10 @@
+[package]
+name = "alfred-platform-windows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alfred-platform = { path = "../alfred-platform" }
+async-trait.workspace = true
+

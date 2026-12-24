@@ -1,0 +1,12 @@
+/target/
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+*.sock
+*.pem
+*.key
+.DS_Store
+Untitled Document
+ascii-art-text (2).png
+

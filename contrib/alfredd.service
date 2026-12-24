@@ -1,0 +1,15 @@
+[Unit]
+Description=Alfred Desktop AI Agent Daemon
+After=graphical-session.target pipewire.service
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/alfredd --quiet
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=graphical-session.target
+

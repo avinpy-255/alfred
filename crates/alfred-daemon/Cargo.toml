@@ -1,0 +1,36 @@
+[package]
+name = "alfred-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "alfredd"
+path = "src/main.rs"
+
+[dependencies]
+alfred-core = { path = "../alfred-core" }
+alfred-llm = { path = "../alfred-llm" }
+alfred-platform = { path = "../alfred-platform" }
+alfred-policy = { path = "../alfred-policy" }
+alfred-remote = { path = "../alfred-remote" }
+alfred-tools = { path = "../alfred-tools" }
+alfred-voice = { path = "../alfred-voice" }
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+alfred-platform-linux = { path = "../alfred-platform-linux" }
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+alfred-platform-windows = { path = "../alfred-platform-windows" }

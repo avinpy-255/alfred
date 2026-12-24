@@ -1,0 +1,28 @@
+[package]
+name = "alfred-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alfred-llm = { path = "../alfred-llm" }
+alfred-platform = { path = "../alfred-platform" }
+alfred-policy = { path = "../alfred-policy" }
+alfred-remote = { path = "../alfred-remote" }
+alfred-tools = { path = "../alfred-tools" }
+alfred-voice = { path = "../alfred-voice" }
+chrono.workspace = true
+dirs.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+

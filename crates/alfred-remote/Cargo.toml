@@ -1,0 +1,26 @@
+[package]
+name = "alfred-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+alfred-policy = { path = "../alfred-policy" }
+alfred-voice = { path = "../alfred-voice" }
+async-trait.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+qrcode.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
