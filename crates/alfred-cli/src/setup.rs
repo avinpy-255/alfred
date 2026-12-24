@@ -193,41 +193,85 @@ pub async fn run_guided_setup(
         }
     }
 
-    // Probe endpoint for available models & select model
+    // Fetch available models (fast GET /models) & select model, then verify tool calling
     loop {
-        println!(
-            "\nChecking connection and discovering models at {}...",
-            cfg.llm.base_url
-        );
+        println!("\nFetching models from {}...", cfg.llm.base_url);
         let probe_client = LlmClient::new(cfg.to_llm_config_with(secret_store))?;
-        let diag = probe_client.probe_capabilities().await;
+        let discovered = match probe_client.list_models().await {
+            Ok(m) => m,
+            Err(e) => {
+                println!(
+                    "[warn] Could not fetch /models ({e}). You can still enter a model ID manually."
+                );
+                Vec::new()
+            }
+        };
 
-        let default_model = if !diag.models_found.is_empty() {
-            let ranked = rank_models_for_preset(chosen.id, diag.models_found.clone());
-            println!("Available models:");
-            for (idx, m) in ranked.iter().take(12).enumerate() {
-                println!("  [{}] {m}", idx + 1);
-            }
-            if ranked.len() > 12 {
-                println!("  ... and {} more", ranked.len() - 12);
-            }
+        let selected_model = if !discovered.is_empty() {
+            let ranked = rank_models_for_preset(chosen.id, discovered);
+            let total = ranked.len();
             let fallback = if ranked.iter().any(|m| m == chosen.default_model) {
                 chosen.default_model.to_string()
             } else {
                 ranked[0].clone()
             };
-            let pick = prompt_line(&format!(
-                "Choose model number [1-{}] or enter model ID [Enter for {fallback}]: ",
-                ranked.len().min(12)
-            ))?;
-            if pick.is_empty() {
-                fallback
-            } else if let Ok(n) = pick.parse::<usize>()
-                && (1..=ranked.len().min(12)).contains(&n)
-            {
-                ranked[n - 1].clone()
-            } else {
-                pick
+
+            let preview_limit = 20.min(total);
+            println!("Available models (showing top {preview_limit} of {total}):");
+            for (idx, m) in ranked.iter().take(preview_limit).enumerate() {
+                println!("  [{}] {m}", idx + 1);
+            }
+            if total > preview_limit {
+                println!("  ... and {} more", total - preview_limit);
+            }
+
+            loop {
+                let pick = prompt_line(&format!(
+                    "Pick [1-{total}], 'all' to show all {total}, '/text' to filter (e.g. /free), or Enter [{fallback}]: "
+                ))?;
+                if pick.is_empty() {
+                    break fallback.clone();
+                }
+                if pick.eq_ignore_ascii_case("all") || pick.eq_ignore_ascii_case("a") {
+                    println!("\nAll {total} models:");
+                    for (idx, m) in ranked.iter().enumerate() {
+                        println!("  [{}] {m}", idx + 1);
+                    }
+                    println!();
+                    continue;
+                }
+                if let Some(filter) = pick.strip_prefix('/').or_else(|| pick.strip_prefix('?')) {
+                    let q = filter.trim().to_ascii_lowercase();
+                    if q.is_empty() {
+                        println!(
+                            "Enter search text after `/` (for example `/free` or `/nemotron`)."
+                        );
+                        continue;
+                    }
+                    let matches: Vec<(usize, &String)> = ranked
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| m.to_ascii_lowercase().contains(&q))
+                        .collect();
+                    if matches.is_empty() {
+                        println!("No models matched '{q}'.");
+                    } else {
+                        println!("\nMatching models ({}):", matches.len());
+                        for (idx, m) in matches {
+                            println!("  [{}] {m}", idx + 1);
+                        }
+                        println!();
+                    }
+                    continue;
+                }
+                if let Ok(n) = pick.parse::<usize>() {
+                    if (1..=total).contains(&n) {
+                        break ranked[n - 1].clone();
+                    }
+                    println!("Number out of range (1..={total}).");
+                    continue;
+                }
+                break pick;
             }
         } else {
             let fallback = if cfg.llm.model != alfred_core::config::PLACEHOLDER_MODEL
@@ -245,9 +289,10 @@ pub async fn run_guided_setup(
             }
         };
 
-        cfg.llm.model = default_model;
+        cfg.llm.model = selected_model;
 
-        // Re-verify selected model + tool calling mode
+        // Verify selected model + tool calling mode
+        println!("Testing {} at {}...", cfg.llm.model, cfg.llm.base_url);
         let final_client = LlmClient::new(cfg.to_llm_config_with(secret_store))?;
         let final_diag = final_client.probe_capabilities().await;
         if final_diag.reachable

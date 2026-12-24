@@ -471,6 +471,38 @@ impl LlmClient {
         Ok(resp)
     }
 
+    /// Lists model IDs reported by `GET /models` without running a completion call.
+    pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
+        let headers = self.headers()?;
+        let resp = self
+            .http
+            .get(self.endpoint("models"))
+            .headers(headers)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(LlmError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| LlmError::InvalidResponse(format!("invalid /models JSON: {e}")))?;
+        let mut models = Vec::new();
+        if let Some(arr) = json.get("data").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    models.push(id.to_string());
+                }
+            }
+        }
+        Ok(models)
+    }
+
     /// Probes `/models` and tests tool calling compatibility for `alfred doctor`.
     pub async fn probe_capabilities(&self) -> LlmDiagnostics {
         let is_remote = is_remote_endpoint(&self.config.base_url);

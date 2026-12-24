@@ -129,6 +129,21 @@ pub fn rank_models_for_preset(preset_id: &str, mut models: Vec<String>) -> Vec<S
                     2
                 }
             }
+            "openrouter" => {
+                if lower.contains("nemotron") && lower.contains(":free") {
+                    0
+                } else if lower.contains(":free") {
+                    1
+                } else if lower.contains("nemotron")
+                    || lower.starts_with("openai/gpt-4o")
+                    || lower.starts_with("anthropic/claude")
+                    || lower.starts_with("google/gemini")
+                {
+                    2
+                } else {
+                    3
+                }
+            }
             _ => 0,
         }
     });
