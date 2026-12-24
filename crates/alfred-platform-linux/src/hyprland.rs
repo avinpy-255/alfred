@@ -111,14 +111,25 @@ pub async fn focus_window(socket_path: &Path, id: &WindowId) -> Result<(), Platf
             id.0
         )));
     }
-    let cmd = format!("dispatch focuswindow address:{}", id.0);
-    let reply = send_ipc(socket_path, &cmd).await?;
+    // Hyprland >=0.56 uses Lua IPC (`hl.dsp.focus`); older Hyprland uses `dispatch focuswindow`.
+    let classic_cmd = format!("dispatch focuswindow address:{}", id.0);
+    let reply = send_ipc(socket_path, &classic_cmd).await?;
     if reply.trim().starts_with("ok") {
+        return Ok(());
+    }
+
+    let lua_cmd = format!(
+        "eval hl.dispatch(hl.dsp.focus({{window=\"address:{}\"}}))",
+        id.0
+    );
+    let lua_reply = send_ipc(socket_path, &lua_cmd).await?;
+    if lua_reply.trim().starts_with("ok") {
         Ok(())
     } else {
         Err(PlatformError::ActionFailed(format!(
-            "Hyprland focuswindow failed: {}",
-            reply.trim()
+            "Hyprland focuswindow failed: {} / {}",
+            reply.trim(),
+            lua_reply.trim()
         )))
     }
 }
