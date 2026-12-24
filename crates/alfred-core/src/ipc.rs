@@ -44,6 +44,7 @@ pub enum IpcRequest {
         approval_id: String,
         accepted: bool,
     },
+    ReloadConfig,
 }
 
 fn default_log_limit() -> usize {
@@ -80,6 +81,7 @@ pub struct DoctorCheckReport {
     pub llm_base_url: String,
     pub llm_model: String,
     pub llm_api_key_present: bool,
+    pub llm_api_key_source: String,
     pub llm_diagnostics: LlmDiagnostics,
     pub desktop: Capabilities,
     pub installed_apps_count: usize,
@@ -121,6 +123,11 @@ pub enum IpcEvent {
         device_id: String,
         device_name: String,
         accepted: bool,
+    },
+    ConfigReloaded {
+        model: String,
+        base_url: String,
+        api_key_source: String,
     },
     ReplyDelta {
         session_id: String,

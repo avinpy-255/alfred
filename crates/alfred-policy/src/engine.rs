@@ -16,7 +16,9 @@ pub struct SensitiveAllowRule {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
+    #[serde(default = "default_allowed_roots")]
     pub allowed_roots: Vec<String>,
+    #[serde(default = "default_auto_allow")]
     pub auto_allow: Vec<String>,
     #[serde(default)]
     pub sensitive_allow_rules: Vec<SensitiveAllowRule>,
@@ -32,6 +34,27 @@ pub struct PolicyConfig {
     pub allow_ydotool: bool,
 }
 
+fn default_allowed_roots() -> Vec<String> {
+    vec![
+        "~/Documents".to_string(),
+        "~/Downloads".to_string(),
+        "~/Projects".to_string(),
+    ]
+}
+
+fn default_auto_allow() -> Vec<String> {
+    vec![
+        "list_windows".to_string(),
+        "search_files".to_string(),
+        "open_app".to_string(),
+        "set_volume".to_string(),
+        "media_control".to_string(),
+        "set_brightness".to_string(),
+        "notify".to_string(),
+        "system_info".to_string(),
+    ]
+}
+
 fn default_retention_days() -> u32 {
     30
 }
@@ -43,24 +66,11 @@ fn default_true() -> bool {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
-            allowed_roots: vec![
-                "~/Documents".to_string(),
-                "~/Downloads".to_string(),
-                "~/Projects".to_string(),
-            ],
-            auto_allow: vec![
-                "list_windows".to_string(),
-                "search_files".to_string(),
-                "open_app".to_string(),
-                "set_volume".to_string(),
-                "media_control".to_string(),
-                "set_brightness".to_string(),
-                "notify".to_string(),
-                "system_info".to_string(),
-            ],
+            allowed_roots: default_allowed_roots(),
+            auto_allow: default_auto_allow(),
             sensitive_allow_rules: Vec::new(),
             allow_phone_dangerous_approval: false,
-            retention_days: 30,
+            retention_days: default_retention_days(),
             sandbox_commands: true,
             sandbox_allow_network: false,
             allow_ydotool: false,

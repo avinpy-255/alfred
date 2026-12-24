@@ -39,27 +39,24 @@ Binaries produced in `target/release/`:
 
 ## Quick Start
 
-1. Create starter config (`~/.config/alfred/config.toml`, mode `0600`):
+1. Run guided setup (pick a provider like Ollama, NVIDIA NIM, OpenAI, OpenRouter, or custom; store API keys securely in the system keyring; auto-discover models; and reload `alfredd`):
    ```bash
-   cargo run --bin alfred -- config init
+   alfred setup
    ```
-2. Set your LLM API key via environment variable (never in `config.toml`):
+2. Check health & compatibility:
    ```bash
-   export ALFRED_API_KEY="..."
+   alfred doctor
    ```
-3. Run health & compatibility diagnostics:
+3. Launch interactive chat (auto-starts `alfredd` and offers guided setup automatically if not configured yet):
    ```bash
-   cargo run --bin alfred -- doctor
-   ```
-4. Launch interactive chat (auto-starts `alfredd` if needed):
-   ```bash
-   cargo run --bin alfred
+   alfred
    ```
 
 ## CLI Reference
 
 ```bash
-alfred                      # interactive chat
+alfred                      # interactive chat (with /setup inside chat)
+alfred setup                # guided provider, keyring API key & model setup
 alfred ask "..."            # single request
 alfred stop                 # cancel active task and child processes
 alfred listen start|stop    # push-to-talk voice capture

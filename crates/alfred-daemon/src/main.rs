@@ -11,6 +11,9 @@ use alfred_core::config::AlfredConfig;
 use alfred_core::ipc::{DaemonStatus, DoctorCheckReport, IpcEvent, IpcRequest, PendingPairSummary};
 use alfred_llm::LlmClient;
 use alfred_platform::Desktop;
+#[cfg(not(target_os = "linux"))]
+use alfred_platform::secrets::NoopSecretStore;
+use alfred_platform::secrets::SecretStore;
 use alfred_policy::store::verify_db_permissions;
 use alfred_policy::{ApprovalMethod, AuditStore, ClientOrigin, PolicyEngine};
 use alfred_remote::pairing::{PairingManager, discover_local_ip, render_terminal_qr};
@@ -25,7 +28,7 @@ use alfred_voice::{SpeechToText, TextToSpeech};
 use anyhow::{Context, bail};
 use clap::Parser;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser, Debug)]
@@ -46,7 +49,9 @@ struct Args {
 
 #[derive(Clone)]
 struct DaemonState {
-    runner: Arc<AgentRunner>,
+    runner: Arc<RwLock<Arc<AgentRunner>>>,
+    store: AuditStore,
+    secrets: Arc<dyn SecretStore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgentSession>>>>>,
     config_path: Option<PathBuf>,
     config_exists: bool,
@@ -57,7 +62,7 @@ struct DaemonState {
 }
 
 struct DaemonRemoteBridge {
-    runner: Arc<AgentRunner>,
+    runner: Arc<RwLock<Arc<AgentRunner>>>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgentSession>>>>>,
     stt: Arc<WhisperStt>,
 }
@@ -123,9 +128,9 @@ impl RemoteBridge for DaemonRemoteBridge {
             }
         });
 
+        let runner = Arc::clone(&*self.runner.read().await);
         let mut session = session_arc.lock().await;
-        let _ = self
-            .runner
+        let _ = runner
             .run_turn(
                 &mut session,
                 &prompt,
@@ -138,7 +143,8 @@ impl RemoteBridge for DaemonRemoteBridge {
     }
 
     async fn cancel(&self, session_id: &str) {
-        self.runner.handle().cancel_session(Some(session_id));
+        let runner = Arc::clone(&*self.runner.read().await);
+        runner.handle().cancel_session(Some(session_id));
     }
 
     async fn confirm(
@@ -147,7 +153,8 @@ impl RemoteBridge for DaemonRemoteBridge {
         approved: bool,
         origin: ClientOrigin,
     ) -> Result<(), String> {
-        self.runner
+        let runner = Arc::clone(&*self.runner.read().await);
+        runner
             .handle()
             .submit_confirmation(
                 confirmation_id,
@@ -190,6 +197,39 @@ fn build_desktop(allow_ydotool: bool) -> Arc<dyn Desktop> {
     }
 }
 
+fn build_secret_store() -> Arc<dyn SecretStore> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(alfred_platform_linux::keyring::LinuxKeyring::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(NoopSecretStore)
+    }
+}
+
+fn build_runner_from_config(
+    config: &AlfredConfig,
+    store: AuditStore,
+    secrets: Arc<dyn SecretStore>,
+) -> anyhow::Result<Arc<AgentRunner>> {
+    let desktop = build_desktop(config.policy.allow_ydotool);
+    let llm = LlmClient::new(config.to_llm_config_with(secrets.as_ref()))
+        .context("initializing LLM client")?;
+    let registry = Arc::new(ToolRegistry::with_all_tools());
+    let policy = Arc::new(PolicyEngine::from_config(&config.policy));
+
+    Ok(Arc::new(AgentRunner::with_secret_store(
+        config.clone(),
+        llm,
+        desktop,
+        registry,
+        policy,
+        store,
+        secrets,
+    )))
+}
+
 fn find_bwrap_available() -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -222,20 +262,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(pruned, "Pruned expired audit tool call records");
     }
 
-    let desktop = build_desktop(config.policy.allow_ydotool);
-    let caps = desktop.capabilities();
-    let llm = LlmClient::new(config.to_llm_config()).context("initializing LLM client")?;
-    let registry = Arc::new(ToolRegistry::with_all_tools());
-    let policy = Arc::new(PolicyEngine::from_config(&config.policy));
-
-    let runner = Arc::new(AgentRunner::new(
-        config.clone(),
-        llm,
-        desktop,
-        registry,
-        policy,
-        store.clone(),
-    ));
+    let secrets = build_secret_store();
+    let initial_runner = build_runner_from_config(&config, store.clone(), Arc::clone(&secrets))?;
+    let caps = initial_runner.desktop().capabilities();
+    let runner = Arc::new(RwLock::new(initial_runner));
 
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let recorder = Arc::new(PushToTalkRecorder::new());
@@ -254,7 +284,7 @@ async fn main() -> anyhow::Result<()> {
         });
         let gw_state = GatewayState {
             config: config.remote.clone(),
-            store,
+            store: store.clone(),
             pairing: Arc::clone(&pairing),
             bridge,
         };
@@ -286,6 +316,8 @@ async fn main() -> anyhow::Result<()> {
     run_server(
         DaemonState {
             runner,
+            store,
+            secrets,
             sessions,
             config_path,
             config_exists,
@@ -335,7 +367,8 @@ async fn run_server(state: DaemonState, socket_path: &Path) -> anyhow::Result<()
         tokio::select! {
             _ = shutdown.cancelled() => {
                 tracing::info!("Shutting down alfredd gracefully");
-                state.runner.handle().cancel_session(None);
+                let r = Arc::clone(&*state.runner.read().await);
+                r.handle().cancel_session(None);
                 state.recorder.cancel();
                 let _ = state.tts.interrupt().await;
                 break;
@@ -384,7 +417,10 @@ async fn wait_for_shutdown_signal() {
 }
 
 #[cfg(unix)]
-async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> anyhow::Result<()> {
+async fn handle_client(
+    stream: tokio::net::UnixStream,
+    mut state: DaemonState,
+) -> anyhow::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcEvent>();
 
@@ -425,7 +461,7 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
             }
             IpcRequest::NewSession => {
                 let id = random_id();
-                let _ = state.runner.store().create_session(&id, None);
+                let _ = state.store.create_session(&id, None);
                 let mut map = state.sessions.lock().await;
                 map.insert(
                     id.clone(),
@@ -446,7 +482,7 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                             Arc::new(Mutex::new(AgentSession::new(sid.clone())))
                         }))
                     };
-                let runner = Arc::clone(&state.runner);
+                let runner = Arc::clone(&*state.runner.read().await);
                 let tx = out_tx.clone();
                 let cancel = CancellationToken::new();
 
@@ -463,7 +499,8 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                 method,
                 origin,
             } => {
-                if let Err(e) = state.runner.handle().submit_confirmation(
+                let runner = Arc::clone(&*state.runner.read().await);
+                if let Err(e) = runner.handle().submit_confirmation(
                     &confirmation_id,
                     ConfirmationReply {
                         approved,
@@ -479,7 +516,8 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
             IpcRequest::Stop { session_id } => {
                 state.recorder.cancel();
                 let _ = state.tts.interrupt().await;
-                let count = state.runner.handle().cancel_session(session_id.as_deref());
+                let runner = Arc::clone(&*state.runner.read().await);
+                let count = runner.handle().cancel_session(session_id.as_deref());
                 let _ = out_tx.send(IpcEvent::Cancelled {
                     session_id: session_id.unwrap_or_else(|| "*".to_string()),
                     reason: format!("Stopped {count} active task(s)"),
@@ -506,10 +544,11 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                 });
             }
             IpcRequest::CreatePairCode => {
+                let runner = Arc::clone(&*state.runner.read().await);
                 let mut mgr = state.pairing.lock().await;
                 let (code, expires_in_secs) = mgr.create_pair_code();
                 let ip = discover_local_ip();
-                let port = state.runner.config().remote.port;
+                let port = runner.config().remote.port;
                 let url = format!("https://{ip}:{port}/?pair={code}");
                 let qr_terminal = render_terminal_qr(&url).unwrap_or_default();
                 let _ = out_tx.send(IpcEvent::PairCodeCreated {
@@ -536,17 +575,18 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                 approval_id,
                 accepted,
             } => {
+                let runner = Arc::clone(&*state.runner.read().await);
                 let resolved = {
                     let mut mgr = state.pairing.lock().await;
                     mgr.resolve_pending_approval(&approval_id, accepted)
                 };
                 match resolved {
                     Some((dev_id, dev_name, token_hash)) => {
-                        if let Err(e) = state.runner.store().register_device(
+                        if let Err(e) = state.store.register_device(
                             &dev_id,
                             &dev_name,
                             &token_hash,
-                            state.runner.config().policy.allow_phone_dangerous_approval,
+                            runner.config().policy.allow_phone_dangerous_approval,
                         ) {
                             let _ = out_tx.send(IpcEvent::Error {
                                 message: format!("failed to persist paired device: {e}"),
@@ -568,8 +608,45 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                     }
                 }
             }
+            IpcRequest::ReloadConfig => match AlfredConfig::load_default() {
+                Ok((new_cfg, new_path)) => {
+                    match build_runner_from_config(
+                        &new_cfg,
+                        state.store.clone(),
+                        Arc::clone(&state.secrets),
+                    ) {
+                        Ok(new_runner) => {
+                            let (_, key_src) = new_cfg.resolve_api_key_with(state.secrets.as_ref());
+                            *state.runner.write().await = new_runner;
+                            state.config_exists = new_path.as_ref().is_some_and(|p| p.exists());
+                            state.config_path = new_path;
+                            tracing::info!(
+                                model = %new_cfg.llm.model,
+                                base_url = %new_cfg.llm.base_url,
+                                "Reloaded Alfred configuration"
+                            );
+                            let _ = out_tx.send(IpcEvent::ConfigReloaded {
+                                model: new_cfg.llm.model,
+                                base_url: new_cfg.llm.base_url,
+                                api_key_source: key_src.to_string(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = out_tx.send(IpcEvent::Error {
+                                message: format!("failed to rebuild agent runner: {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = out_tx.send(IpcEvent::Error {
+                        message: format!("failed to reload config: {e}"),
+                    });
+                }
+            },
             IpcRequest::Status => {
-                let cfg = state.runner.config();
+                let runner = Arc::clone(&*state.runner.read().await);
+                let cfg = runner.config();
                 let active_sessions = state.sessions.lock().await.len();
                 let status = DaemonStatus {
                     version: brand::VERSION.to_string(),
@@ -577,9 +654,9 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                     llm_base_url: cfg.llm.base_url.clone(),
                     llm_model: cfg.llm.model.clone(),
                     is_remote_llm: cfg.is_remote_llm(),
-                    desktop: state.runner.desktop().capabilities(),
+                    desktop: runner.desktop().capabilities(),
                     active_sessions,
-                    active_tasks: state.runner.handle().active_task_count(),
+                    active_tasks: runner.handle().active_task_count(),
                 };
                 let _ = out_tx.send(IpcEvent::StatusReport(status));
             }
@@ -587,32 +664,36 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                 let st = state.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let cfg = st.runner.config();
-                    let llm_diag = st.runner.llm().probe_capabilities().await;
-                    let desktop = st.runner.desktop().capabilities();
-                    let apps_count = st
-                        .runner
+                    let runner = Arc::clone(&*st.runner.read().await);
+                    let cfg = runner.config();
+                    let (key, key_source) = cfg.resolve_api_key_with(st.secrets.as_ref());
+                    let llm_diag = runner.llm().probe_capabilities().await;
+                    let desktop = runner.desktop().capabilities();
+                    let apps_count = runner
                         .desktop()
                         .list_apps()
                         .await
                         .map(|a| a.len())
                         .unwrap_or(0);
-                    let db_path = st.runner.store().path().map(Path::to_path_buf);
+                    let db_path = st.store.path().map(Path::to_path_buf);
                     let db_perms_ok = db_path
                         .as_deref()
                         .and_then(|p| verify_db_permissions(p).ok())
                         .unwrap_or(false);
+                    let cfg_exists =
+                        st.config_path.as_ref().is_some_and(|p| p.exists()) || st.config_exists;
 
                     let report = DoctorCheckReport {
                         daemon_version: brand::VERSION.to_string(),
                         daemon_pid: std::process::id(),
                         config_path: st.config_path.map(|p| p.display().to_string()),
-                        config_exists: st.config_exists,
+                        config_exists: cfg_exists,
                         db_path: db_path.map(|p| p.display().to_string()),
                         db_permissions_ok: db_perms_ok,
                         llm_base_url: cfg.llm.base_url.clone(),
                         llm_model: cfg.llm.model.clone(),
-                        llm_api_key_present: cfg.resolve_api_key().is_some(),
+                        llm_api_key_present: key.is_some(),
+                        llm_api_key_source: key_source.to_string(),
                         llm_diagnostics: llm_diag,
                         desktop,
                         installed_apps_count: apps_count,
@@ -628,18 +709,16 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
                     let _ = tx.send(IpcEvent::DoctorReport(Box::new(report)));
                 });
             }
-            IpcRequest::ListLog { limit } => {
-                match state.runner.store().recent_tool_calls(limit.clamp(1, 500)) {
-                    Ok(entries) => {
-                        let _ = out_tx.send(IpcEvent::AuditLog { entries });
-                    }
-                    Err(e) => {
-                        let _ = out_tx.send(IpcEvent::Error {
-                            message: format!("failed to read audit log: {e}"),
-                        });
-                    }
+            IpcRequest::ListLog { limit } => match st_recent_logs(&state, limit) {
+                Ok(entries) => {
+                    let _ = out_tx.send(IpcEvent::AuditLog { entries });
                 }
-            }
+                Err(e) => {
+                    let _ = out_tx.send(IpcEvent::Error {
+                        message: format!("failed to read audit log: {e}"),
+                    });
+                }
+            },
         }
     }
 
@@ -648,11 +727,19 @@ async fn handle_client(stream: tokio::net::UnixStream, state: DaemonState) -> an
     Ok(())
 }
 
+fn st_recent_logs(
+    state: &DaemonState,
+    limit: usize,
+) -> Result<Vec<alfred_policy::ToolCallRecord>, alfred_policy::PolicyError> {
+    state.store.recent_tool_calls(limit.clamp(1, 500))
+}
+
 async fn handle_listen_stop(
     state: DaemonState,
     session_id: Option<String>,
     out_tx: mpsc::UnboundedSender<IpcEvent>,
 ) {
+    let runner = Arc::clone(&*state.runner.read().await);
     let mut samples = match state.recorder.stop() {
         Ok(s) => s,
         Err(e) => {
@@ -663,14 +750,13 @@ async fn handle_listen_stop(
         }
     };
 
-    if state.runner.config().voice.debug_keep_audio
-        && let Some(data_dir) = state.runner.store().path().and_then(|p| p.parent())
+    if runner.config().voice.debug_keep_audio
+        && let Some(data_dir) = state.store.path().and_then(|p| p.parent())
     {
         let _ = write_debug_wav(&data_dir.join("debug-audio"), &samples);
     }
 
     let transcript_res = state.stt.transcribe(&samples).await;
-    // Delete audio immediately after transcription unless debugging is enabled
     samples.fill(0.0);
     drop(samples);
 
@@ -709,8 +795,8 @@ async fn handle_listen_stop(
     let (turn_tx, mut turn_rx) = mpsc::unbounded_channel();
     let forward_tx = out_tx.clone();
     let tts = Arc::clone(&state.tts);
-    let tts_ready = state.runner.config().voice.enabled && tts.is_ready();
-    let desktop = Arc::clone(state.runner.desktop());
+    let tts_ready = runner.config().voice.enabled && tts.is_ready();
+    let desktop = Arc::clone(runner.desktop());
 
     let tts_forward = tokio::spawn(async move {
         let mut chunker = SentenceChunker::default();
@@ -744,8 +830,7 @@ async fn handle_listen_stop(
     });
 
     let mut session = session_arc.lock().await;
-    let _ = state
-        .runner
+    let _ = runner
         .run_turn(
             &mut session,
             &transcript,

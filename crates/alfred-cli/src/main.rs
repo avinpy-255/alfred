@@ -1,5 +1,7 @@
 //! `alfred` CLI client for Alfred.
 
+mod setup;
+
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -9,6 +11,9 @@ use alfred_core::brand;
 use alfred_core::config::AlfredConfig;
 use alfred_core::ipc::{DaemonStatus, DoctorCheckReport, IpcEvent, IpcRequest};
 use alfred_llm::ActiveToolMode;
+#[cfg(not(target_os = "linux"))]
+use alfred_platform::secrets::NoopSecretStore;
+use alfred_platform::secrets::SecretStore;
 use alfred_policy::{ApprovalMethod, AuditStore, ClientOrigin, Risk};
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
@@ -41,6 +46,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Guided provider, model, and API key setup (stores keys in system keyring).
+    Setup,
     /// Run a single request and exit.
     Ask {
         /// Prompt text to send to Alfred.
@@ -106,6 +113,17 @@ fn ensure_not_root() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn build_secret_store() -> Box<dyn SecretStore> {
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(alfred_platform_linux::keyring::LinuxKeyring::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Box::new(NoopSecretStore)
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     ensure_not_root()?;
@@ -116,9 +134,24 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .unwrap_or_else(AlfredConfig::default_socket_path);
     let use_color = brand::colors_enabled(std::io::stdout().is_terminal());
+    let secrets = build_secret_store();
 
     match cli.command {
-        None => run_interactive(&socket_path, !cli.no_autostart, cli.quiet, use_color).await,
+        None => {
+            run_interactive(
+                &socket_path,
+                !cli.no_autostart,
+                cli.quiet,
+                use_color,
+                secrets.as_ref(),
+            )
+            .await
+        }
+        Some(Commands::Setup) => {
+            setup::run_guided_setup(secrets.as_ref(), use_color, !cli.quiet).await?;
+            reload_daemon_if_running(&socket_path).await;
+            Ok(())
+        }
         Some(Commands::Ask { prompt }) => {
             let text = prompt.join(" ");
             run_ask(&socket_path, !cli.no_autostart, cli.quiet, use_color, &text).await
@@ -130,7 +163,9 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Log { limit }) => {
             run_log(&socket_path, !cli.no_autostart, cli.quiet, use_color, limit).await
         }
-        Some(Commands::Config { action }) => run_config_cmd(action, cli.quiet, use_color),
+        Some(Commands::Config { action }) => {
+            run_config_cmd(action, cli.quiet, use_color, secrets.as_ref())
+        }
         Some(Commands::Listen { action }) => {
             run_listen(&socket_path, !cli.no_autostart, action, use_color).await
         }
@@ -205,6 +240,19 @@ impl IpcClient {
     }
 }
 
+async fn reload_daemon_if_running(socket_path: &Path) {
+    if let Ok(mut client) = IpcClient::connect(socket_path, false).await
+        && client.send(&IpcRequest::ReloadConfig).await.is_ok()
+        && let Ok(Some(IpcEvent::ConfigReloaded {
+            model,
+            base_url,
+            api_key_source,
+        })) = client.recv().await
+    {
+        println!("Reloaded running daemon: {model} ({base_url}, key={api_key_source})");
+    }
+}
+
 fn spawn_daemon(socket_path: &Path) -> anyhow::Result<()> {
     let daemon_bin = find_daemon_binary()?;
     let mut cmd = std::process::Command::new(daemon_bin);
@@ -260,9 +308,10 @@ async fn run_interactive(
     autostart: bool,
     quiet: bool,
     use_color: bool,
+    secrets: &dyn SecretStore,
 ) -> anyhow::Result<()> {
     let mut client = IpcClient::connect(socket_path, autostart).await?;
-    let status = fetch_status(&mut client).await?;
+    let mut status = fetch_status(&mut client).await?;
 
     if !quiet {
         let header = brand::render_identity_block(
@@ -276,8 +325,34 @@ async fn run_interactive(
             Some(&status.desktop.desktop_name),
         );
         println!("{header}");
+    }
+
+    if let Ok((cfg, cfg_path)) = AlfredConfig::load_default()
+        && cfg.needs_setup(cfg_path.as_deref())
+        && std::io::stdin().is_terminal()
+    {
+        println!("Alfred does not have an LLM provider configured yet.");
+        print!("Run guided setup now? [Y/n]: ");
+        std::io::stdout().flush()?;
+        let mut ans = String::new();
+        std::io::stdin().read_line(&mut ans)?;
+        let ans = ans.trim().to_ascii_lowercase();
+        if ans.is_empty() || ans == "y" || ans == "yes" {
+            setup::run_guided_setup(secrets, use_color, false).await?;
+            client.send(&IpcRequest::ReloadConfig).await?;
+            if let Some(IpcEvent::ConfigReloaded { .. }) = client.recv().await? {
+                status = fetch_status(&mut client).await?;
+                println!(
+                    "Ready! Connected to {} ({}).\n",
+                    status.llm_model, status.llm_base_url
+                );
+            }
+        }
+    }
+
+    if !quiet {
         println!(
-            "Type a request, or `/help`, `/new`, `/status`, `/log`, `/exit`. Ctrl+C cancels an active task.\n"
+            "Type a request, or `/setup`, `/help`, `/new`, `/status`, `/log`, `/exit`. Ctrl+C cancels an active task.\n"
         );
     }
 
@@ -317,8 +392,30 @@ async fn run_interactive(
 
         match input {
             "/exit" | "/quit" | "exit" | "quit" => break,
+            "/setup" => {
+                if let Err(e) = setup::run_guided_setup(secrets, use_color, false).await {
+                    println!("Setup cancelled: {e}");
+                    continue;
+                }
+                client.send(&IpcRequest::ReloadConfig).await?;
+                match client.recv().await? {
+                    Some(IpcEvent::ConfigReloaded {
+                        model,
+                        base_url,
+                        api_key_source,
+                    }) => {
+                        println!("Reloaded daemon: {model} ({base_url}, key={api_key_source})");
+                    }
+                    Some(IpcEvent::Error { message }) => {
+                        eprintln!("Reload error: {message}");
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             "/help" => {
                 println!("Commands:");
+                println!("  /setup   Choose LLM provider, model, and save API key to keyring");
                 println!("  /new     Start a fresh session (clears conversation & taint state)");
                 println!("  /status  Show daemon model and desktop capability status");
                 println!("  /log     Show last 15 audit log entries");
@@ -656,8 +753,7 @@ async fn run_pair(
     }
 
     let mut client = IpcClient::connect(socket_path, autostart).await?;
-    let status = fetch_status(&mut client).await?;
-    let _ = status;
+    let _status = fetch_status(&mut client).await?;
 
     let (cfg, _) = AlfredConfig::load_default()?;
     if !cfg.remote.enabled {
@@ -808,7 +904,7 @@ fn print_doctor_report(r: &DoctorCheckReport, use_color: bool) {
     match (&r.config_path, r.config_exists) {
         (Some(p), true) => println!("{ok} Config file: {p}"),
         (Some(p), false) => {
-            println!("{warn} Config file missing ({p}); using defaults (run `alfred config init`)")
+            println!("{warn} Config file missing ({p}); run `alfred setup`")
         }
         (None, _) => println!("{warn} Config directory unavailable; using defaults"),
     }
@@ -853,9 +949,10 @@ fn print_doctor_report(r: &DoctorCheckReport, use_color: bool) {
         println!("{ok} Local LLM endpoint");
     }
     println!(
-        "  {} API key env present: {}",
+        "  {} API key present: {} (source={})",
         flag(r.llm_api_key_present),
-        r.llm_api_key_present
+        r.llm_api_key_present,
+        r.llm_api_key_source
     );
     if r.llm_diagnostics.reachable {
         println!("{ok} LLM reachable");
@@ -874,7 +971,7 @@ fn print_doctor_report(r: &DoctorCheckReport, use_color: bool) {
             println!("{fail} Neither native tool calling nor JSON fallback succeeded");
         }
     } else {
-        println!("{fail} LLM endpoint unreachable");
+        println!("{fail} LLM endpoint unreachable (run `alfred setup` to configure a provider)");
     }
     for detail in &r.llm_diagnostics.details {
         println!("  - {detail}");
@@ -955,7 +1052,12 @@ fn print_audit_entries(entries: &[alfred_policy::ToolCallRecord]) {
     }
 }
 
-fn run_config_cmd(action: ConfigAction, quiet: bool, use_color: bool) -> anyhow::Result<()> {
+fn run_config_cmd(
+    action: ConfigAction,
+    quiet: bool,
+    use_color: bool,
+    secrets: &dyn SecretStore,
+) -> anyhow::Result<()> {
     if !quiet && std::io::stdout().is_terminal() {
         println!(
             "{}",
@@ -967,7 +1069,10 @@ fn run_config_cmd(action: ConfigAction, quiet: bool, use_color: bool) -> anyhow:
             let path = AlfredConfig::default_config_path()
                 .context("cannot determine XDG config directory")?;
             if AlfredConfig::write_sample_if_missing(&path)? {
-                println!("Created starter config (mode 0600) at {}", path.display());
+                println!(
+                    "Created starter config (mode 0600) at {} — run `alfred setup` to configure your LLM.",
+                    path.display()
+                );
             } else {
                 println!("Config already exists at {}", path.display());
             }
@@ -975,17 +1080,25 @@ fn run_config_cmd(action: ConfigAction, quiet: bool, use_color: bool) -> anyhow:
         }
         ConfigAction::Show => {
             let (cfg, path) = AlfredConfig::load_default()?;
+            let (key, src) = cfg.resolve_api_key_with(secrets);
             println!(
                 "Config path: {}",
                 path.map(|p| p.display().to_string())
                     .unwrap_or_else(|| "<unavailable>".to_string())
             );
             println!(
-                "LLM: base_url={}, model={}, api_key_env={} (present={})",
+                "Provider:    {}",
+                cfg.llm
+                    .provider
+                    .as_deref()
+                    .unwrap_or("<custom/unspecified>")
+            );
+            println!(
+                "LLM:         base_url={}, model={}, key_present={} (source={})",
                 cfg.llm.base_url,
                 cfg.llm.model,
-                cfg.llm.api_key_env,
-                cfg.resolve_api_key().is_some()
+                key.is_some(),
+                src
             );
             println!("Allowed roots: {:?}", cfg.policy.allowed_roots);
             println!("Auto-allow:    {:?}", cfg.policy.auto_allow);

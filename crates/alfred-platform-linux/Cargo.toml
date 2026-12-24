@@ -8,6 +8,7 @@ license.workspace = true
 alfred-platform = { path = "../alfred-platform" }
 async-trait.workspace = true
 dirs.workspace = true
+keyring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

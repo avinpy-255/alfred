@@ -8,6 +8,7 @@ use std::time::Duration;
 use alfred_llm::{
     ChatMessage, LlmClient, LlmError, LlmStreamEvent, ToolCallRequest, ToolDefinition,
 };
+use alfred_platform::secrets::{NoopSecretStore, SecretStore};
 use alfred_platform::{Capabilities, Desktop};
 use alfred_policy::confirmation::CONFIRMATION_TTL;
 use alfred_policy::{
@@ -123,6 +124,7 @@ pub struct AgentRunner {
     registry: Arc<ToolRegistry>,
     policy: Arc<PolicyEngine>,
     store: AuditStore,
+    secrets: Arc<dyn SecretStore>,
     handle: AgentHandle,
 }
 
@@ -135,6 +137,26 @@ impl AgentRunner {
         policy: Arc<PolicyEngine>,
         store: AuditStore,
     ) -> Self {
+        Self::with_secret_store(
+            config,
+            llm,
+            desktop,
+            registry,
+            policy,
+            store,
+            Arc::new(NoopSecretStore),
+        )
+    }
+
+    pub fn with_secret_store(
+        config: AlfredConfig,
+        llm: LlmClient,
+        desktop: Arc<dyn Desktop>,
+        registry: Arc<ToolRegistry>,
+        policy: Arc<PolicyEngine>,
+        store: AuditStore,
+        secrets: Arc<dyn SecretStore>,
+    ) -> Self {
         Self {
             config,
             llm,
@@ -142,6 +164,7 @@ impl AgentRunner {
             registry,
             policy,
             store,
+            secrets,
             handle: AgentHandle::new(),
         }
     }
@@ -270,7 +293,7 @@ impl AgentRunner {
         let max_retries = self.config.agent.max_malformed_retries;
         let mut malformed_retries = 0usize;
 
-        let secret_val = self.config.resolve_api_key();
+        let (secret_val, _) = self.config.resolve_api_key_with(self.secrets.as_ref());
         let secrets: Vec<&str> = secret_val.as_deref().into_iter().collect();
 
         for _step in 0..max_steps {

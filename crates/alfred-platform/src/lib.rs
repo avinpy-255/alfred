@@ -4,6 +4,7 @@
 //! `alfred-core` can compile identically across Linux and Windows.
 
 pub mod fake;
+pub mod secrets;
 
 use std::path::Path;
 

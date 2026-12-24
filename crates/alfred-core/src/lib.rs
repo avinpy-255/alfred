@@ -4,6 +4,7 @@ pub mod agent;
 pub mod brand;
 pub mod config;
 pub mod ipc;
+pub mod setup;
 
 pub use agent::{AgentHandle, AgentRunner, AgentSession, ConfirmationReply};
 pub use config::{AlfredConfig, ConfigError};

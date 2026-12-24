@@ -3,6 +3,7 @@
 pub mod dbus;
 pub mod desktop_entry;
 pub mod hyprland;
+pub mod keyring;
 pub mod system_tools;
 pub mod volume;
 
